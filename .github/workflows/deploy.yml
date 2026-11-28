@@ -33,7 +33,7 @@ jobs:
   deploy:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: ruff
-    uses: variamosple/.github/.github/workflows/deploy.yml@v1
+    uses: variamosple/.github/.github/workflows/deploy.yml@v2
     with:
       image: variamos_semantictranslator
       service: semantic_translator
