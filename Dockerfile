@@ -29,8 +29,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy the application (excluding ignored files in .dockerignore)
 COPY . .
 
-# Give ownership to the non-root user
-RUN chown -R appuser:appuser /app
+# The code stays owned by root: the service account can read it, not change it.
+# It writes only in /tmp (solver programs, UVL files).
+RUN chmod -R u=rwX,go=rX /app
 
 # Switch to non-root user
 USER appuser
