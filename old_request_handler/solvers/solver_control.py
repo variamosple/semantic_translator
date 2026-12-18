@@ -71,6 +71,9 @@ class SolverController:
                 self.result_function = results.Result.from_z3_output
             case _:
                 raise TypeError("Language unsupported")
+        # Names of the variables the translation declared, the same for every
+        # solver: the only values a query may name.
+        self.variable_names = frozenset(generic_csp.var_decls.keys())
         self.n_features = len(generic_csp.var_decls.keys())
         self.n_constraints = len(generic_csp.constraints)
 

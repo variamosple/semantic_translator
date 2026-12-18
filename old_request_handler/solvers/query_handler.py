@@ -142,11 +142,7 @@ class QueryHandler:
                 case query.OperationEnum.get_code:
                     return self.controller.get_code()
                 case query.OperationEnum.optimize:
-                    # check that the query contains an optimization target
-                    if self.query_obj.optimization_target is None:
-                        raise exceptions.QueryException(
-                            "No optimization target specified"
-                        )
+                    self.check_optimization_target()
                     if self.query_obj.optimization_direction not in [
                         query.OptimizationDirectionEnum.min,
                         query.OptimizationDirectionEnum.max,
@@ -159,6 +155,25 @@ class QueryHandler:
                         direction=self.query_obj.optimization_direction,
                     )
                     return optim_result
+
+    def check_optimization_target(self):
+        """Refuse a target that is not a variable declared by the model.
+
+        The SWI-Prolog and MiniZinc bridges write the target as it is into the
+        program they run: anything else than a variable name would change that
+        program (RSO-49, RSO-58). This check runs before any bridge, for every
+        solver.
+        """
+        target = self.query_obj.optimization_target
+        if target is None or target == "":
+            raise exceptions.InvalidQueryException(
+                "optimization_target is required for the optimize operation"
+            )
+        if target not in self.controller.variable_names:
+            raise exceptions.InvalidQueryException(
+                "optimization_target must be the name of a variable of the "
+                "model (UUID_ followed by the id of an element or attribute)"
+            )
 
     def pretty_model(self):
         regex = re.compile(r"(UUID(?:_[a-f0-9]+){5})")
