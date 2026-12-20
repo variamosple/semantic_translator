@@ -30,13 +30,15 @@ class Database:
         self._pool.close()
 
     @contextmanager
-    def connection(self) -> Iterator[Connection]:
-        with self._pool.connection() as conn:
+    def connection(self, timeout: float | None = None) -> Iterator[Connection]:
+        """A connection of the pool; waits at most timeout seconds for one (the
+        pool's own 30 s when None)."""
+        with self._pool.connection(timeout=timeout) as conn:
             yield conn
 
     @contextmanager
-    def cursor(self) -> Iterator:
-        with self.connection() as conn:
+    def cursor(self, timeout: float | None = None) -> Iterator:
+        with self.connection(timeout=timeout) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 yield cur
 
