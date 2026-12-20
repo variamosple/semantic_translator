@@ -1,5 +1,10 @@
-from dataclasses import dataclass
-from swiplserver import PrologMQI, PrologThread, PrologResultNotAvailableError
+from dataclasses import dataclass, field
+from swiplserver import (
+    PrologMQI,
+    PrologQueryTimeoutError,
+    PrologResultNotAvailableError,
+    PrologThread,
+)
 from old_request_handler.targets.swi.swi_model import SWIModel
 from old_request_handler.targets.solver_model import SolverModel
 from old_request_handler.utils.exceptions import SolverException
@@ -9,6 +14,7 @@ import typing
 import time
 from old_request_handler.variamos import model as mdl
 from old_request_handler.variamos import query
+from solver_limits import Deadline, SolverTimeout
 
 
 @dataclass
@@ -22,6 +28,11 @@ class SWIBridge:
     It uses the async query interface of the server, which allows for setting
     a timeout and for looking for arbritrary numbers of solutions.
     """
+
+    # Shared by every solver call of the request (EV-123)
+    deadline: Deadline = field(default_factory=Deadline)
+    # False when the time limit cut a list of solutions
+    complete: bool = True
 
     def translate(self, model: SWIModel):
         """
@@ -169,44 +180,44 @@ program([!!!]) :-
         return an empty list if the model is unsatisfiable or nothing is found
         within the timeout.
 
-        It handles the actual query, and uses a python thread timer to set a
-        timeout. If the timeout expires, the prolog thread is killed and only
-        the solutions found up to that point are returned. The prolog thread
-        only lives for the duration of the query and there is therefore a
-        performance penalty that comes with using this function, but it
-        provides a way to avoid having to manage a long-lived connection to
-        the server.
+        It handles the actual query, and waits for each solution at most the
+        time left to the request (EV-123). When the deadline passes, the
+        Prolog process is killed: the solutions found up to that point are
+        returned, marked incomplete, and no solution at all raises
+        SolverTimeout (RSN-63). The prolog process only lives for the
+        duration of the query and there is therefore a performance penalty
+        that comes with using this function, but it provides a way to avoid
+        having to manage a long-lived connection to the server.
 
         @temp_file_name: The name of the file to be queried
         @query_str: A string representing the query to be run
         @n_sols: The number of solutions to find
         """
-        time_limit = 180.0
         sols = []
-        with PrologMQI() as mqi:
+        timed_out = False
+        mqi = PrologMQI()
+        try:
+            mqi.start()
             with PrologThread(mqi) as prolog_thread:
-                print(temp_file_name)
                 load_query_str = f"['{temp_file_name}']"
-                print(load_query_str)
-                prolog_thread.query(load_query_str + ".")
-                print("file loaded")
-                prolog_thread.query_async(query_str, find_all=False)
-                # start python thread timer
-                # if timer expires, kill the prolog thread
-                start_time = time.perf_counter()
-                print("starting timer ", start_time)
-                while (
-                    not (
-                        (loop_time := time.perf_counter()) - start_time
-                        > time_limit
+                try:
+                    prolog_thread.query(
+                        load_query_str + ".",
+                        query_timeout_seconds=self.deadline.require(),
                     )
-                    and len(sols) < n_sols
-                ):
+                except PrologQueryTimeoutError:
+                    raise SolverTimeout(self.deadline.seconds)
+                prolog_thread.query_async(query_str, find_all=False)
+                while len(sols) < n_sols:
+                    remaining = self.deadline.remaining()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
                     try:
-                        result = prolog_thread.query_async_result(60)
-                    except PrologResultNotAvailableError:
-                        raise SolverException("something went wrong with the query")
-                    print("loop time ", loop_time)
+                        result = prolog_thread.query_async_result(remaining)
+                    except (PrologResultNotAvailableError, PrologQueryTimeoutError):
+                        timed_out = True
+                        break
                     if result is None or result is False:
                         break
                     else:  # result is a solution
@@ -221,8 +232,17 @@ program([!!!]) :-
                         ):
                             raise SolverException("SWI Invalid Result")
                         sols.append(result[0])
-                # after the timer expires or the prolog thread finishes
-                prolog_thread.stop()
+                if timed_out:
+                    # The query still runs in Prolog: an orderly stop would
+                    # wait for it. The process is killed below.
+                    mqi.connection_failed = True
+        finally:
+            # Kill, not an orderly stop: a query still running must not keep
+            # the process (and its worker) alive.
+            mqi.stop(kill=True)
+        if timed_out and not sols:
+            raise SolverTimeout(self.deadline.seconds)
+        self.complete = not timed_out
         return sols
 
     def update_model(self, model: mdl.Model, rules, result):

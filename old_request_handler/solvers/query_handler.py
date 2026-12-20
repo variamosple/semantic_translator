@@ -11,6 +11,7 @@ from old_request_handler.utils import exceptions
 from old_request_handler.solvers import solver_control
 from old_request_handler.grammars import clif
 from old_request_handler.generators import uvl_clif_generator, vmos_clif_generator
+from solver_limits import Deadline
 
 class QueryHandler:
     query_obj: query.Query
@@ -28,9 +29,12 @@ class QueryHandler:
         # clif_model: clif.Text,
         translation_rules: rules.Rules | None = None,
         model_str: str | None = None,
+        deadline: Deadline | None = None,
     ) -> None:
         # the query object is always the same
         self.query_obj = query_obj
+        # Started with the request: the translation counts too (EV-123)
+        self.deadline = deadline or Deadline()
         thread_time0 = time.thread_time_ns()
         ### Init should depend on the input type
         match input:
@@ -76,7 +80,14 @@ class QueryHandler:
                 # vmos_model=model_obj,
                 vmos_graph=nx_graph,
                 translation_rules=translation_rules,
+                deadline=self.deadline,
             )
+
+    @property
+    def complete(self) -> bool:
+        """False when the time limit cut the answer (partial list, optimum not
+        proven)."""
+        return self.controller is None or self.controller.complete
 
     def create_clif_ast(self, 
         #rules: rules.Rules, graph: nx.DiGraph

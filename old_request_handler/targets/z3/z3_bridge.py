@@ -1,13 +1,18 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 import z3
 
 from old_request_handler.targets.z3.z3_model import Z3Model
 from old_request_handler.variamos import query
+from solver_limits import Deadline, SolverTimeout
 
 
 @dataclass
 class Z3Bridge:
+    # Shared by every solver call of the request (EV-123)
+    deadline: Deadline = field(default_factory=Deadline)
+    # False when the time limit cut a list of solutions or an optimization
+    complete: bool = True
 
     def translate(self, model: Z3Model):
         raise NotImplementedError("Z3 does not generate a program to return")
@@ -18,7 +23,7 @@ class Z3Bridge:
         s.add(model.constraints)
         thread_time1 = time.thread_time_ns()
         self.code_gen_time = thread_time1 - thread_time0
-        sols = run_iterative_solve(s, model, n_sols)
+        sols, self.complete = run_iterative_solve(s, model, n_sols, self.deadline)
         thread_time2 = time.thread_time_ns()
         self.bridge_solve_time = thread_time2 - thread_time1
         return sols
@@ -42,37 +47,53 @@ class Z3Bridge:
             o.minimize(obj_var)
         else:
             o.maximize(obj_var)
-        sols = run_iterative_solve(o, model, n_sols)
+        sols, self.complete = run_iterative_solve(o, model, n_sols, self.deadline)
         thread_time2 = time.thread_time_ns()
         self.bridge_solve_time = thread_time2 - thread_time1
         return sols
 
 
-def run_iterative_solve(s: z3.Solver | z3.Optimize, model: Z3Model, n_sols):
-    time_limit = 60.0
+def run_iterative_solve(
+    s: z3.Solver | z3.Optimize, model: Z3Model, n_sols, deadline: Deadline
+) -> tuple[list[dict], bool]:
+    """Up to n_sols solutions, and whether the list is complete.
+
+    Each check of Z3 gets the time left to the request: a check that does not
+    end (RSO-30, a sum of cubes) stops at the deadline. A partial list is
+    returned as incomplete; no solution at all raises SolverTimeout.
+    """
     sols: list[dict] = []
-    start_time = time.perf_counter()
-    print("starting timer ", start_time)
-    all_smt_gen = all_smt(s, model.var_decls.values())
-    while (
-        not ((loop_time := time.perf_counter()) - start_time > time_limit)
-        and len(sols) < n_sols
-    ):
+    all_smt_gen = all_smt(s, model.var_decls.values(), deadline)
+    while len(sols) < n_sols:
         try:
             result = next(all_smt_gen)
-            sols.append(
-                {
-                    var_name: result[var]
-                    for var_name, var in model.var_decls.items()
-                }
-            )
-            print("loop time ", loop_time)
         except StopIteration:
             break
-    return sols
+        except SolverTimeout:
+            if not sols:
+                raise
+            return sols, False
+        sols.append(
+            {
+                var_name: result[var]
+                for var_name, var in model.var_decls.items()
+            }
+        )
+    return sols, True
 
 
-def all_smt(s: z3.Solver | z3.Optimize, initial_terms):
+def _check(s: z3.Solver | z3.Optimize, deadline: Deadline):
+    """s.check(), stopped by Z3 itself when the deadline passes."""
+    s.set("timeout", deadline.require_ms())
+    result = s.check()
+    if result == z3.unknown:
+        reason = s.reason_unknown()
+        if deadline.expired() or "timeout" in reason or "cancel" in reason:
+            raise SolverTimeout(deadline.seconds)
+    return result
+
+
+def all_smt(s: z3.Solver | z3.Optimize, initial_terms, deadline: Deadline):
     def block_term(s, m, t):
         s.add(t != m.eval(t, model_completion=True))
 
@@ -80,7 +101,7 @@ def all_smt(s: z3.Solver | z3.Optimize, initial_terms):
         s.add(t == m.eval(t, model_completion=True))
 
     def all_smt_rec(terms):
-        if z3.sat == s.check():
+        if z3.sat == _check(s, deadline):
             m = s.model()
             yield m
             for i in range(len(terms)):

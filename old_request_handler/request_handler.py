@@ -11,6 +11,12 @@ from old_request_handler.utils.exceptions import (
     SolverException,
 )
 from old_request_handler.utils import enums
+from solver_limits import (
+    TIMEOUT_STATUS,
+    Deadline,
+    SolverTimeout,
+    solution_count_error,
+)
 
 def request_handler():
     try:
@@ -20,6 +26,25 @@ def request_handler():
         return _corsify_actual_response(
             make_response(jsonify({"data": {"error": str(err)}}), 400)
         )
+    except SolverTimeout as err:
+        # The time limit passed before any answer (EV-123, RSN-63). Not a 503
+        # nor a 504: a client would send the same request again, or take it
+        # for a failing proxy. The message is meant for the user.
+        return _corsify_actual_response(
+            make_response(
+                jsonify({"data": {"error": str(err), "status": TIMEOUT_STATUS}}),
+                422,
+            )
+        )
+
+
+def check_solution_count(query_obj, request_bytes: int):
+    """Refuse an nsolve that would build too large an answer (RSO-31)."""
+    if query_obj.operation != "nsolve":
+        return
+    error = solution_count_error(query_obj.operation_n, request_bytes)
+    if error is not None:
+        raise InvalidQueryException(error)
 
 
 def _request_handler():
@@ -28,6 +53,9 @@ def _request_handler():
     elif request.method == "POST":
         """Handle a translation request for a given <language>."""
         t0 = time.thread_time_ns()
+        # Time limit of the whole request, translation included (EV-123)
+        deadline = Deadline()
+        request_bytes = request.content_length or len(request.get_data())
         content = request.json
         ## Now we need to handle queries that may come from other clients than just vmos
         if "input" in content["data"]: # pyright: ignore
@@ -50,21 +78,25 @@ def _request_handler():
                     query_json=content["data"]["query"],  # pyright: ignore
                     selectedModelId=selectedModel,
                 )
+                check_solution_count(query, request_bytes)
                 qh = query_handler.QueryHandler(
                     nx_graph=graph,
                     query_obj=query,
                     translation_rules=rules,
                     input=input,
+                    deadline=deadline,
                 )
             case enums.InputEnum.uvl:
                 (query, model_str) = transform.transform_uvl_request_to_python(content) # pyright: ignore
                 # Case where the request comes from UVL
                 # We need to make a large refactor on the i/o side
                 # to handle the different types of input languages
+                check_solution_count(query, request_bytes)
                 qh = query_handler.QueryHandler(
                     query_obj=query,
                     model_str=model_str,
                     input=input,
+                    deadline=deadline,
                 )
                 model_idx = None
                 model = None
@@ -104,7 +136,7 @@ def construct_response(
         return _corsify_actual_response(
             jsonify(
                 {
-                    "data": {"content": query_result},
+                    "data": _data(query_result, qh),
                     "statistics": {**qh.get_statistics(), "total_time": total_time},
                 }
             )
@@ -142,7 +174,7 @@ def construct_response(
             project_copies.append(p_c)
         return _corsify_actual_response(
             jsonify(
-                {"data": {"content": project_copies}, "statistics": qh.get_statistics()}
+                {"data": _data(project_copies, qh), "statistics": qh.get_statistics()}
             )
         )
     elif query_result.solution.single_solution:  # type: ignore
@@ -165,13 +197,24 @@ def construct_response(
         return _corsify_actual_response(
             jsonify(
                 {
-                    "data": {"content": content["data"]["project"]},
+                    "data": _data(content["data"]["project"], qh),
                     "statistics": qh.get_statistics(),
                 }
             )
         )
     else:
         raise RuntimeError("Unknown query result")
+
+
+def _data(content, qh: query_handler.QueryHandler) -> dict:
+    """The data of an answer. When the time limit cut it (a part of the
+    solutions asked, an optimum not proven), it says so: complete is false and
+    status is "timeout" (RSN-63)."""
+    data = {"content": content}
+    if not qh.complete:
+        data["complete"] = False
+        data["status"] = TIMEOUT_STATUS
+    return data
 
 
 def _build_cors_preflight_response():

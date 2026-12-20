@@ -14,6 +14,7 @@ from old_request_handler.utils import exceptions
 from old_request_handler.utils import uuid_utils
 from old_request_handler.variamos import query, model, rules
 from old_request_handler.solvers import results
+from solver_limits import Deadline
 
 
 class SolverController:
@@ -33,7 +34,12 @@ class SolverController:
         # vmos_model: model.Model,
         vmos_graph: nx.DiGraph,
         translation_rules: rules.Rules,
+        deadline: Deadline | None = None,
     ) -> None:
+        # Time left to the request, shared by every solver call (EV-123)
+        deadline = deadline or Deadline()
+        # False once the time limit cut a list of solutions or an optimization
+        self.complete = True
         # self.vmos_model = vmos_model
         self.vmos_graph = vmos_graph
         self.translation_rules = translation_rules
@@ -52,14 +58,14 @@ class SolverController:
                 self.constraint_model = MZNModel.from_gen_csp(generic_csp)
                 thread_time3 = time.thread_time_ns()
                 self.constraint_model_time = thread_time3 - thread_time2
-                self.bridge = MiniZincBridge()
+                self.bridge = MiniZincBridge(deadline=deadline)
                 self.result_function = results.Result.from_minizinc_output
             case TargetLang.swi:
                 thread_time2 = time.thread_time_ns()
                 self.constraint_model = SWIModel.from_gen_csp(generic_csp)
                 thread_time3 = time.thread_time_ns()
                 self.constraint_model_time = thread_time3 - thread_time2
-                self.bridge = SWIBridge()
+                self.bridge = SWIBridge(deadline=deadline)
                 self.result_function = results.Result.from_swi_output
             case TargetLang.z3:
                 thread_time2 = time.thread_time_ns()
@@ -67,7 +73,7 @@ class SolverController:
                 self.constraint_model = Z3Model.from_gen_csp(generic_csp)
                 thread_time3 = time.thread_time_ns()
                 self.constraint_model_time = thread_time3 - thread_time2
-                self.bridge = Z3Bridge()
+                self.bridge = Z3Bridge(deadline=deadline)
                 self.result_function = results.Result.from_z3_output
             case _:
                 raise TypeError("Language unsupported")
@@ -301,6 +307,7 @@ class SolverController:
         solution = self.bridge.solve(self.constraint_model, n_sols)
         self.code_gen_time = self.bridge.code_gen_time
         self.bridge_solve_time = self.bridge.bridge_solve_time
+        self.complete = self.complete and self.bridge.complete
         return self.result_function(solution)
 
     def optimize(self, objective: str, direction: query.OptimizationDirectionEnum):
@@ -308,6 +315,7 @@ class SolverController:
         solution = self.bridge.optimize(self.constraint_model, objective, direction)
         self.code_gen_time = self.bridge.code_gen_time
         self.bridge_solve_time = self.bridge.bridge_solve_time
+        self.complete = self.complete and self.bridge.complete
         result = self.result_function(solution)
         return result
 

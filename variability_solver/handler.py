@@ -1,6 +1,7 @@
 from flask import Request, Response, jsonify
 from pydantic import ValidationError
 
+from solver_limits import MAX_SOLUTIONS, TIMEOUT_STATUS, SolverTimeout
 from variability_solver.backends.minizinc.backend import GecodeBackend
 from variability_solver.backends.z3.backend import Z3Backend
 from variability_solver.frontends.clif.frontend import CLIFFrontend
@@ -38,6 +39,9 @@ class Handler:
         except ValidationError as e:
             return Response(e.json(), status=400, mimetype="application/json")
 
+        if query.limit is not None and query.limit > MAX_SOLUTIONS:
+            return Response(f"limit must be at most {MAX_SOLUTIONS}", status=400)
+
         # Parse the input into the IR
 
         FRONTENDS = {
@@ -67,7 +71,11 @@ class Handler:
             )
 
         backend = BACKENDS[solver]()
-        result = backend.execute(ir, query, options)
+        try:
+            result = backend.execute(ir, query, options)
+        except SolverTimeout as e:
+            # The time limit passed (EV-123): a status, not a failure page.
+            return jsonify({"status": TIMEOUT_STATUS, "error": str(e)}), 422
 
         return jsonify(
             {
