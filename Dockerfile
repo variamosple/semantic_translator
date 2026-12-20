@@ -14,7 +14,10 @@ RUN apt-get update \
     minizinc \
     swi-prolog \
     # Clean up
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    # The manual of SWI-Prolog is not used, and holds example SSL keys that
+    # the image check reports.
+    && rm -rf /usr/share/swi-prolog/doc
 
 # Set the working directory
 WORKDIR /app
@@ -37,4 +40,6 @@ RUN chmod -R u=rwX,go=rX /app
 USER appuser
 
 EXPOSE 5000
-CMD ["gunicorn", "--bind=0.0.0.0:5000", "--workers=4", "--timeout=0", "app:app"]
+# Bind, workers, the 270 s timeout and the process group of each worker:
+# gunicorn.conf.py (EV-123).
+CMD ["gunicorn", "--config=gunicorn.conf.py", "app:app"]
